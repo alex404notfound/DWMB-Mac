@@ -1,0 +1,443 @@
+import Foundation
+import Observation
+
+public protocol CaptureFactory: Sendable {
+    func eligibleDevices() throws -> [CaptureDevice]
+    func makeCapture(for device: CaptureDevice) -> PacketCapturing
+    /// BSD name of the interface backing the default route, or nil if it cannot be determined.
+    /// Defaulted so existing factories keep compiling; overridable so the auto-selection path in
+    /// `beginCapture` is reachable from tests without touching the machine's real network state.
+    func primaryInterfaceName() -> String?
+}
+
+public extension CaptureFactory {
+    func primaryInterfaceName() -> String? { CaptureDevices.primaryInterfaceName() }
+}
+
+public struct LivePcapCaptureFactory: CaptureFactory {
+    public init() {}
+    public func eligibleDevices() throws -> [CaptureDevice] { try CaptureDevices.eligible() }
+    public func makeCapture(for device: CaptureDevice) -> PacketCapturing { PacketCapture(device: device) }
+}
+
+/// Owns the `start()` continuation for a pending adapter choice.
+///
+/// A reference type so that a request the UI drops on the floor — a sheet dismissed by swiping,
+/// pressing Escape, or setting `deviceRequest = nil` directly — still resumes `start()` from its
+/// `deinit` instead of leaving it suspended forever. It also makes `choose` idempotent: resuming a
+/// `CheckedContinuation` twice traps, and a UI that fires both a button action and a dismiss handler
+/// would otherwise crash the app.
+private final class SelectionContinuation {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<CaptureDevice?, Never>?
+
+    init(_ continuation: CheckedContinuation<CaptureDevice?, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(_ device: CaptureDevice?) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: device)
+    }
+
+    deinit { resume(nil) }
+}
+
+/// Handed to the UI when more than one adapter is eligible. Call `choose` once the user has picked
+/// (or cancelled); dropping the request without choosing is treated as a cancellation.
+public struct DeviceSelectionRequest: Identifiable {
+    public let id = UUID()
+    public let devices: [CaptureDevice]
+    private let continuation: SelectionContinuation
+
+    fileprivate init(devices: [CaptureDevice], continuation: CheckedContinuation<CaptureDevice?, Never>) {
+        self.devices = devices
+        self.continuation = SelectionContinuation(continuation)
+    }
+
+    /// Resumes the suspended `start()`. `nil` cancels. Calls after the first are ignored.
+    public func choose(_ device: CaptureDevice?) { continuation.resume(device) }
+}
+
+/// Port of the static `DWMBClient` class + the parts of `ApiManager` that own state.
+@MainActor @Observable
+public final class ClientController {
+    // Inputs
+    public var callsign = ""
+    public var registrationCode = ""
+    public var useTestServer = false
+
+    // Outputs
+    public private(set) var isRegistered = false
+    public private(set) var isCapturing = false
+    /// The spec's `registering` state: true from the moment `start()` is entered until it returns.
+    ///
+    /// Nothing else observable changes while `api.register` is in flight, so without this a Start
+    /// button bound to `isRegistered`/`isCapturing` stays enabled for the whole network round-trip.
+    /// Preferred over a `phase` enum because the controller already publishes `isRegistered` and
+    /// `isCapturing` separately (that is what the Windows UI binds to, and Task 11 mirrors it): an
+    /// enum would be a second, redundant encoding of the same state that could drift out of step,
+    /// while the UI predicate here is a single `isStarting || isCapturing`.
+    public private(set) var isStarting = false
+    public private(set) var inputsLocked = false
+    public private(set) var forwardStatus = ForwardStatus()
+    public var deviceRequest: DeviceSelectionRequest?
+    /// Adapter the current capture is running on, for display. Set when a capture starts; cleared by
+    /// `stop()`. Exists so an auto-selected adapter is visible in the UI rather than log-only.
+    public private(set) var selectedDeviceName: String?
+
+    public let logger: DWMBLogger
+
+    @ObservationIgnored private let makeAPI: @Sendable (URL) -> DWMBAPI
+    @ObservationIgnored private let captureFactory: CaptureFactory
+    @ObservationIgnored private let heartbeatInterval: Duration
+    @ObservationIgnored private var api: DWMBAPI?
+    @ObservationIgnored private var capture: PacketCapturing?
+    @ObservationIgnored private var pipeline: MessagePipeline?
+    @ObservationIgnored private let heartbeat = HeartbeatHandle()
+
+    /// Incremented on every capture start. A stopped session's pipeline keeps draining its queue in
+    /// the background (see `stop()`), and a dead reader thread reports its error asynchronously, so
+    /// both channels carry the session they belong to and are ignored once superseded. Without this,
+    /// a late failure from the previous session would overwrite the `forwardStatus` that the new
+    /// session just reset to zero — the port's stand-in for `DWMBClient.ResetForwardStatus()`.
+    /// Internal `get` (not `private`) only so the snapshot-ordering test can address the live
+    /// session without depending on the counter's absolute value.
+    @ObservationIgnored private(set) var session = 0
+
+    public init(logger: DWMBLogger = DWMBLogger(),
+                makeAPI: @escaping @Sendable (URL) -> DWMBAPI = { DWMBAPIClient(serverURL: $0) },
+                captureFactory: CaptureFactory = LivePcapCaptureFactory(),
+                heartbeatInterval: Duration = .seconds(55)) {
+        self.logger = logger
+        self.makeAPI = makeAPI
+        self.captureFactory = captureFactory
+        self.heartbeatInterval = heartbeatInterval
+    }
+
+    /// A controller dropped without `stop()` (its window closed, a test finishing) must not leave an
+    /// immortal timer beating against the server. Mirrors `MessagePipeline.deinit` and
+    /// `PacketCapture.deinit { stop() }`. `deinit` cannot touch main-actor-isolated mutable state,
+    /// which is why the task handle lives in `HeartbeatHandle` rather than in a `var` here.
+    deinit { heartbeat.cancel() }
+
+    // MARK: Start
+
+    /// Port of `DWMBClient.MainApp` + `BeginCapture`.
+    public func start() async -> Result<Void, DWMBError> {
+        // Re-entrancy guard. Windows gets this for free: `MainApp` runs synchronously on the UI
+        // thread and blocks the message pump, so btnStart cannot fire twice. Making `start()` async
+        // removed that protection and nothing replaced it: a second Start (a double-click during the
+        // registration round-trip, or a stale binding) would re-register, bump `session`, and — if
+        // its capture then failed to start — strand the first session's capture and pipeline,
+        // forwarding forever with no way to stop them. See `clearCapturingUnlessASessionSurvives()`.
+        //
+        // Reports `.failure` rather than an idempotent `.success(())`: a success return would have
+        // the UI lock inputs and claim a capture this call did not create (and that may never exist,
+        // if the in-flight start then fails). It follows `stop()`'s Windows-derived idiom for a call
+        // that did nothing — log a plain sentence, report the no-op to the caller.
+        guard !isStarting && !isCapturing else {
+            logger.log("Client is already starting or capturing.  Nothing to start.")
+            return .failure(.alreadyRunning)
+        }
+        isStarting = true
+        // Cleared on every *return*. `start()` can also suspend indefinitely at the adapter picker
+        // below, on a CheckedContinuation that cancellation cannot interrupt; `DeviceSelectionRequest`
+        // resumes with nil from its box's deinit, so a sheet that is dismissed and released recovers.
+        // The residual contract for Task 11's UI: a request that is published must eventually be
+        // either chosen or released — holding one forever parks `start()` and, with it, `isStarting`.
+        defer { isStarting = false }
+        logger.log("Starting DWMBClient MainApp")
+        guard FSDLineParser.isValidCallsign(callsign) else {
+            logger.log("[DWMB_API_ERROR] - Callsign contained impermissible characters")
+            return .failure(.invalidCallsign)
+        }
+        logger.log("Client was started with the following arguments: \(callsign) \(registrationCode)")
+        do {
+            let environment: ServerEnvironment = useTestServer ? .development : .production
+            let url = try ServerConfig.serverURL(for: environment)
+            let api = makeAPI(url)
+            self.api = api
+            logger.log("[INFO] Server configured (\(environment.rawValue)): \(url.absoluteString)")
+
+            let registration: RegistrationResponse
+            do {
+                registration = try await api.register(token: registrationCode, callsign: callsign)
+            } catch let DWMBError.registrationFailed(detail) {
+                logger.log("[DWMB_API_ERROR] - Client failed to register with the server. \(detail)")
+                // Deliberately does NOT clear `isRegistered`. From idle it is already false, so the
+                // old assignment was a no-op there; but a *re*-registration that fails while we
+                // already hold one (register succeeded, capture did not, user pressed Start again)
+                // would have cleared it while the earlier registration was still live server-side
+                // and its heartbeat still ticking. With inputs locked (see the divergence note
+                // below) that stranded the user: `deregister()` refuses on `isRegistered`, and the
+                // inputs cannot be edited — a dead end needing a restart, with the registration
+                // still live on the server.
+                return .failure(.registrationFailed(detail: detail))
+            }
+            isRegistered = true
+            // Deliberate, documented divergence from the Windows client: `btnStart_Click` calls
+            // `LockInputs()` only when `MainApp` reports success (MainWindow.cs:86), so a
+            // registration that succeeds while the capture does not start (no adapter, picker
+            // cancelled, BPF denied) leaves the callsign/code/test-server inputs editable even
+            // though the client IS registered server-side. The spec governs here ("Inputs ... are
+            // disabled while registered/capturing and re-enabled after a successful deregister")
+            // because the Windows behaviour is a latent bug: with the code still editable the user
+            // can change it and then deregister with the wrong one, which fails and strands their
+            // registration server-side.
+            inputsLocked = true
+            // `ApiManager.Register` starts the heartbeat timer on success, before `BeginCapture` runs,
+            // and it keeps ticking if the capture then fails to start.
+            startHeartbeat(api: api, token: registration.token)
+
+            try await beginCapture(api: api, token: registration.token)
+            return .success(())
+        } catch let error as DWMBError {
+            switch error {
+            case .adapterSelectionCancelled: logger.log("[INFO] Start aborted: \(error.errorDescription ?? "")")
+            case .configuration, .noAdapter: logger.log("[CONFIG-ERROR] \(error.errorDescription ?? "")")
+            case .capture: logger.log("[CRASH] - Failed to start capture: \(error.errorDescription ?? "")")
+            default: logger.log("[CRASH] - An unexpected error occurred: \(error.errorDescription ?? "")")
+            }
+            clearCapturingUnlessASessionSurvives()
+            return .failure(error)
+        } catch {
+            // Windows logs `ex.Message` here (DWMBClient.cs:130), and the sibling handler above uses
+            // `errorDescription`; `\(error)` would print the raw case instead.
+            logger.log("[CRASH] - An unexpected error occurred: \(error.localizedDescription)")
+            clearCapturingUnlessASessionSurvives()
+            return .failure(.unexpected(error.localizedDescription))
+        }
+    }
+
+    /// Windows clears `IsCapturing` unconditionally when `MainApp` fails (DWMBClient.cs:113-131).
+    /// Doing that here can be unsafe: `stop()` short-circuits on `guard isCapturing`, so clearing the
+    /// flag while an EARLIER session's capture is still open would strand its reader thread and its
+    /// pipeline — still forwarding to Discord, with no way for the user to stop them, while the UI
+    /// shows a clean idle status. `capture` is assigned only together with `isCapturing = true`, so a
+    /// non-nil `capture` here means exactly that, and the flag must stay set so `stop()` can reach it.
+    ///
+    /// The re-entrancy guard at the top of `start()` already makes that unreachable; this is the
+    /// backstop that keeps the invariant — *after a failed `start()`, either nothing is capturing or
+    /// `stop()` can still stop it* — true by construction rather than by the guard alone.
+    private func clearCapturingUnlessASessionSurvives() {
+        if capture == nil { isCapturing = false }
+    }
+
+    private func beginCapture(api: DWMBAPI, token: String) async throws {
+        let devices = try captureFactory.eligibleDevices()
+        guard !devices.isEmpty else {
+            logger.log("[CAPTURE] No suitable network adapter found.")
+            throw DWMBError.noAdapter
+        }
+        let device: CaptureDevice
+        if devices.count == 1 {
+            device = devices[0]
+        } else if let primary = CaptureDevices.preferred(named: captureFactory.primaryInterfaceName(),
+                                                         from: devices) {
+            // Divergence from Windows, requested by the user after seeing the picker in real use:
+            // when the host's own default route runs over one of the candidates, that is the adapter
+            // carrying the VATSIM connection, so ask nobody. It stays correct when the route is a
+            // VPN tunnel, because the primary interface follows the route rather than the hardware.
+            //
+            // The picker below is kept, not dead: it still runs when several adapters qualify and
+            // none of them is the primary — a machine with no default route, or one routing through
+            // an interface libpcap did not offer us. `selectedDeviceName` publishes the outcome so a
+            // wrong guess is visible in the window instead of only in the log, which is the one thing
+            // choosing silently costs the user.
+            logger.log("[CAPTURE] Auto-selected the primary network adapter: \(primary.displayName)")
+            device = primary
+        } else {
+            let chosen = await withCheckedContinuation { continuation in
+                deviceRequest = DeviceSelectionRequest(devices: devices, continuation: continuation)
+            }
+            deviceRequest = nil
+            guard let chosen else { throw DWMBError.adapterSelectionCancelled }
+            device = chosen
+        }
+
+        // A fresh pipeline per start is load-bearing, not a style choice: it is how the port
+        // reproduces the Windows client re-reading `callsign` under `stateLock` on every packet
+        // (a new pipeline captures the current one) and calling `ResetForwardStatus()` at capture
+        // start (a new pipeline starts at zero, and `forwardStatus` below is reset to match).
+        session &+= 1
+        let session = self.session
+        let pipeline = MessagePipeline(callsign: callsign, forwarder: APIForwarder(api: api, token: token),
+                                       logger: logger) { [weak self] status in
+            // `onStatusChanged` runs on the pipeline's consumer task, not the main actor.
+            Task { @MainActor in self?.applyForwardStatus(status, session: session) }
+        }
+        let capture = captureFactory.makeCapture(for: device)
+        forwardStatus = ForwardStatus()
+        do {
+            try capture.start(onPacket: { linkType, packet in
+                if let payload = PacketDecoder.tcpPayload(linkType: linkType, packet: packet) {
+                    pipeline.ingest(payload: payload)
+                }
+            }, onError: { [weak self] message in
+                // Also raised from a foreign thread (the libpcap reader), so hop to the main actor.
+                Task { @MainActor in self?.captureFailed(message, session: session) }
+            })
+        } catch {
+            await pipeline.finish()
+            throw error
+        }
+        self.capture = capture
+        self.pipeline = pipeline
+        isCapturing = true
+        // Set here rather than at the point of choice: assigning it earlier would leave a stale
+        // adapter showing in the window after a `capture.start()` that threw.
+        selectedDeviceName = device.friendlyName ?? device.name
+        // Windows logs this once `device.Open()` has succeeded and the filter is applied
+        // (DWMBClient.cs:317-319). `PacketCapture.start` merges open + filter + reader start into one
+        // call, so the line lands after that call succeeds: a device that could not be opened logs no
+        // "Starting..." line, exactly as on Windows, where an `Open` failure never reaches line 319.
+        logger.log("Starting FSD packet capture on device: \(device.displayName)")
+        logger.log("FSD packet capture started (background).")
+    }
+
+    /// Applies a status snapshot from the pipeline, dropping the ones that must not be shown.
+    ///
+    /// Internal rather than `private` so the ordering rule below can be tested directly: each
+    /// snapshot is delivered by its own `Task { @MainActor in ... }`, and independent tasks cannot be
+    /// forced into a chosen order from outside.
+    func applyForwardStatus(_ status: ForwardStatus, session: Int) {
+        guard session == self.session else { return }   // a pipeline we already abandoned
+        // Monotonic within a session: `MessagePipeline.recordFailure` only ever increments, so a
+        // snapshot that does not advance the count is one that overtook a later one on the way to the
+        // main actor. Applying it would leave the UI showing permanently fewer failures than happened.
+        guard status.failures > forwardStatus.failures else { return }
+        forwardStatus = status
+    }
+
+    /// Called (on the main actor) when the reader thread dies on a libpcap read error.
+    /// The capture is already closed; tear down the rest of the session state.
+    private func captureFailed(_ message: String, session: Int) {
+        // The session check comes first: a superseded capture's reader dying is not a user-visible
+        // event (we replaced that capture ourselves), and logging it would report a dead session's
+        // death as though the live one had just failed.
+        guard session == self.session else { return }   // a capture we already replaced
+        logger.log("[CAPTURE-ERROR] Capture stopped unexpectedly: \(message)")
+        // The user may have stopped between the reader dying and this hop landing; `stop()` would
+        // then log "Client was not capturing.  Nothing to stop." for something they never did.
+        if isCapturing { stop() }
+    }
+
+    /// Port of `MainWindow.btnTest_Click`, which the shipping Windows client never reached: the
+    /// XAML wires 12 controls (`IComponentConnector.Connect` cases 1-12) and none of them is a test
+    /// button, so the handler is dead code. Restored as a live diagnostic, because without it the
+    /// only way to learn whether the server is reachable is to register and wait for a message.
+    ///
+    /// Windows builds a throwaway `ApiManager("asdf1234", "N98765")` for the check, so it needs no
+    /// real credentials; this does not touch the registration token either. It does follow the
+    /// test-server toggle, so it checks the server Start would actually use rather than a fixed one.
+    public func testConnection() async -> (reachable: Bool, url: URL?) {
+        let environment: ServerEnvironment = useTestServer ? .development : .production
+        guard let url = try? ServerConfig.serverURL(for: environment) else {
+            logger.log("[CONFIG-ERROR] Connection test could not resolve a server URL.")
+            return (false, nil)
+        }
+        let reachable = await makeAPI(url).testConnection()
+        logger.log("Connection test response: \(reachable ? "True" : "False") (\(url.absoluteString))")
+        return (reachable, url)
+    }
+
+    // MARK: Stop / Deregister
+
+    /// Port of `DWMBClient.Stop`: only meaningful while capturing; registration is kept.
+    @discardableResult
+    public func stop() -> Bool {
+        guard api != nil else { return false }   // matches Windows: no log when there is no session
+        guard isCapturing else {
+            logger.log("Client was not capturing.  Nothing to stop.")
+            return false
+        }
+        // `capture.stop()` blocks the MAIN ACTOR until the reader thread has joined: it sets
+        // libpcap's breakloop flag and then busy-waits (`while !t.isFinished`). The flag is only
+        // observed once `pcap_next_ex` returns, so the wait lasts up to the 2000 ms read timeout —
+        // and can last longer on a quiet interface, because the buffer timeout is not guaranteed to
+        // fire in the absence of matching traffic (`man pcap`, on the buffer-timeout caveat). The UI
+        // stall is deliberate and reviewed: returning before the reader has joined would leave a
+        // packet in flight that could still be ingested into the pipeline abandoned just below, and a
+        // duplicate forward is a duplicate Discord DM. Correctness wins; do not reorder this teardown.
+        capture?.stop()
+        capture = nil
+        // Fire-and-forget on purpose: `stop()` is synchronous and returns Bool, per Windows
+        // semantics. The `Task` holds the last strong reference to the pipeline, so it stays alive
+        // until its queue has drained; a start that follows immediately builds a *new* pipeline, and
+        // the capture is already closed above, so the two can never both be fed the same packet.
+        // Late status updates from the draining pipeline are dropped by the session check.
+        if let pipeline { Task { await pipeline.finish() } }
+        pipeline = nil
+        isCapturing = false
+        selectedDeviceName = nil
+        stopHeartbeat()
+        logger.log("FSD packet capture stopped.")
+        return true
+    }
+
+    /// Port of `MainWindow.btnDeregister_Click` + `DWMBClient.Deregister`. Uses the typed
+    /// registration code (not the server token), exactly like the Windows client.
+    public func deregister() async -> Bool {
+        stop()
+        guard let api, isRegistered else {
+            logger.log("Client is not registered.  Cannot deregister.")
+            return false
+        }
+        do {
+            let ok = try await api.deregister(token: registrationCode)
+            if ok {
+                isRegistered = false
+                stopHeartbeat()
+                inputsLocked = false
+            }
+            return ok
+        } catch {
+            logger.log("[CRASH] - An unexpected error occurred: \(error.localizedDescription)")
+            logger.log("MAYDAY MAYDAY!  Something went wrong when deregistering!!!!")
+            return false
+        }
+    }
+
+    // MARK: Heartbeat
+
+    private func startHeartbeat(api: DWMBAPI, token: String) {
+        let interval = heartbeatInterval
+        heartbeat.replace(with: Task { [logger] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                if Task.isCancelled { break }
+                if await api.heartbeat(token: token) == false {
+                    logger.log(" -- Heartbeat failed.")
+                }
+            }
+        })
+    }
+
+    private func stopHeartbeat() { heartbeat.cancel() }
+}
+
+/// Owns the heartbeat `Task` outside the main actor.
+///
+/// `ClientController` is `@MainActor`, and a `deinit` cannot touch main-actor-isolated mutable state,
+/// so the handle cannot live in a `var` on the controller if `deinit` is to cancel it. Parking it in
+/// an immutable `let` box that is safe to touch from anywhere solves that.
+private final class HeartbeatHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+
+    /// Cancels whatever was running and installs `new` (`nil` to only cancel). The cancellation
+    /// happens outside the lock: `Task.cancel()` can run cancellation handlers synchronously.
+    func replace(with new: Task<Void, Never>?) {
+        lock.lock()
+        let previous = task
+        task = new
+        lock.unlock()
+        previous?.cancel()
+    }
+
+    func cancel() { replace(with: nil) }
+}

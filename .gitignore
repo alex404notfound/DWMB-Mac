@@ -1,0 +1,7 @@
+.build/
+*.xcodeproj
+*.dmg
+dist/
+.DS_Store
+.superpowers/
+docs/

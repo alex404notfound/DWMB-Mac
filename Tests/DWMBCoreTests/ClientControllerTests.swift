@@ -216,14 +216,21 @@ extension Result where Success == Void, Failure == DWMBError {
     let en1 = CaptureDevice(name: "en1", friendlyName: "Ethernet", description: nil, addresses: ["10.0.0.3"], isLoopback: false)
 
     /// Each controller logs to its own temp file; every test deletes it in a `defer`, matching the
-    /// pattern MessagePipelineTests established.
+    /// pattern MessagePipelineTests established. Watchdog/notice intervals default to the real
+    /// (long) values so the watchdog is inert in every test that is not about it.
     func make(devices: [CaptureDevice], api: FakeAPI, capture: FakeCapture = FakeCapture(),
-              primaryInterface: String? = nil) -> ClientController {
+              primaryInterface: String? = nil,
+              watchdogThreshold: Duration = .seconds(30),
+              watchdogCheckInterval: Duration = .seconds(5),
+              noticeRetryInterval: Duration = .seconds(30)) -> ClientController {
         let logger = DWMBLogger(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent("dwmb-ctl-\(UUID().uuidString).txt"))
         let c = ClientController(logger: logger, makeAPI: { _ in api },
                                  captureFactory: FakeCaptureFactory(devices: devices, capture: capture,
                                                                     primaryInterface: primaryInterface),
-                                 heartbeatInterval: .milliseconds(20))
+                                 heartbeatInterval: .milliseconds(20),
+                                 watchdogThreshold: watchdogThreshold,
+                                 watchdogCheckInterval: watchdogCheckInterval,
+                                 noticeRetryInterval: noticeRetryInterval)
         c.callsign = "BAW123"; c.registrationCode = "code1"
         return c
     }
@@ -874,5 +881,146 @@ extension Result where Success == Void, Failure == DWMBError {
             }
             cursor = found.upperBound
         }
+    }
+
+    // MARK: Connection-loss notification
+
+    /// A shortened watchdog for the tests that are about it: 80 ms threshold, 10 ms checks.
+    func makeWatched(api: FakeAPI, capture: FakeCapture) -> ClientController {
+        make(devices: [en0], api: api, capture: capture,
+             watchdogThreshold: .milliseconds(80), watchdogCheckInterval: .milliseconds(10),
+             noticeRetryInterval: .milliseconds(10))
+    }
+
+    let positionLine = "@N:BAW123:1200:1:51.4775:-0.4614:100:0:4261412864:20\r\n"
+
+    /// The headline feature: silence after traffic logs the loss and DMs it via the server,
+    /// with sender DWMB, the session token, and the last-seen timestamp in the body.
+    @Test func silenceAfterTrafficLogsAndDMsTheLoss() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let capture = FakeCapture()
+        let c = makeWatched(api: api, capture: capture)
+        defer { removeLog(c) }
+
+        #expect(await c.start().error == nil)
+        capture.deliver(positionLine)                       // traffic, but nothing forwardable
+        #expect(await waitUntil { api.forwarded.count == 1 })
+
+        let notice = api.forwarded[0]
+        #expect(notice.sender == "DWMB")
+        #expect(notice.recipient == "BAW123")
+        #expect(notice.message.hasPrefix("VATSIM connection lost — no FSD traffic since "))
+        #expect(notice.message.contains(DWMBLogger.timestamp(notice.timestamp)))
+        #expect(api.forwardTokens.last == "srv")            // notices ride the server token
+        #expect(c.forwardStatus == ForwardStatus())         // and never touch wallop health
+        #expect(try readLog(c).contains("[FSD] VATSIM connection lost — no FSD traffic since "))
+        _ = c.stop()
+    }
+
+    @Test func trafficResumingLogsAndDMsTheRestoration() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let capture = FakeCapture()
+        let c = makeWatched(api: api, capture: capture)
+        defer { removeLog(c) }
+
+        #expect(await c.start().error == nil)
+        capture.deliver(positionLine)
+        #expect(await waitUntil { api.forwarded.count == 1 })   // lost
+
+        capture.deliver(positionLine)                           // the connection comes back
+        #expect(await waitUntil { api.forwarded.count == 2 })
+        let notice = api.forwarded[1]
+        #expect(notice.sender == "DWMB")
+        #expect(notice.recipient == "BAW123")
+        #expect(notice.message.hasPrefix("VATSIM connection restored at "))
+        #expect(notice.message.contains(DWMBLogger.timestamp(notice.timestamp)))
+        #expect(try readLog(c).contains("[FSD] VATSIM connection restored."))
+        _ = c.stop()
+    }
+
+    /// The Wi-Fi-death case end to end: the notice cannot be forwarded either, retries without
+    /// ever touching forwardStatus, and lands when the network returns.
+    @Test func anUndeliverableNoticeRetriesWithoutTouchingForwardStatus() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        api.forwardError = .api("[Message forwarding error] offline")
+        let capture = FakeCapture()
+        let c = makeWatched(api: api, capture: capture)
+        defer { removeLog(c) }
+
+        #expect(await c.start().error == nil)
+        capture.deliver(positionLine)
+        #expect(await waitUntil { api.forwardEntries >= 3 })    // attempt + retries in flight
+        #expect(c.forwardStatus == ForwardStatus(), "notice failures must not show as wallop failures")
+
+        api.forwardError = nil                                  // the network returns
+        // FakeAPI.forwarded records every attempt that gets past the gate, failures included (see
+        // its doc comment) — with retries already in flight its count cannot fall back to a fixed
+        // number, so the log's one-shot "delivered" line is the unambiguous completion signal.
+        #expect(await waitUntil { (try? readLog(c))?.contains("[FSD] Connection notice delivered.") == true })
+        #expect(api.forwarded.last?.message.hasPrefix("VATSIM connection lost — no FSD traffic since ") == true)
+        #expect(c.forwardStatus == ForwardStatus())
+        let log = try readLog(c)
+        #expect(log.occurrences(of: "[FSD] Could not deliver connection notice yet (network down?) — will retry.") == 1)
+        #expect(log.occurrences(of: "[FSD] Connection notice delivered.") == 1)
+        _ = c.stop()
+    }
+
+    /// Stop before the threshold elapses: the watchdog dies with the session, and the isCapturing
+    /// guard would drop any callback that had already hopped.
+    @Test func stopTearsTheWatchdogDownWithTheCapture() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let capture = FakeCapture()
+        let c = makeWatched(api: api, capture: capture)
+        defer { removeLog(c) }
+
+        #expect(await c.start().error == nil)
+        capture.deliver(positionLine)
+        #expect(c.stop() == true)                               // well before the 80 ms threshold
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(api.forwarded.isEmpty)
+        #expect(!(try readLog(c)).contains("[FSD] VATSIM connection lost"))
+    }
+
+    /// Capturing without ever seeing VATSIM traffic stays quiet forever — the idle state.
+    @Test func capturingWithoutVatsimTrafficRaisesNothing() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let capture = FakeCapture()
+        let c = makeWatched(api: api, capture: capture)
+        defer { removeLog(c) }
+
+        #expect(await c.start().error == nil)
+        try await Task.sleep(for: .milliseconds(300))           // ~4 thresholds of no traffic at all
+        #expect(api.forwarded.isEmpty)
+        #expect(!(try readLog(c)).contains("[FSD]"))
+        _ = c.stop()
+    }
+
+    /// `connectionLost`/`connectionRestored` are `func`, not `private`, precisely so this can call
+    /// them directly — the real watchdog only ever calls in on the session it was built for, so
+    /// nothing else exercises the guards. A stale hop landing after `stop()`, or after a `stop()`
+    /// immediately followed by a new `start()`, must not log or DM under a superseded or dead session.
+    @Test func connectionLostAndRestoredIgnoreASupersededOrStoppedSession() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let c = make(devices: [en0], api: api)              // inert watchdog: it never fires on its own
+        defer { removeLog(c) }
+        #expect(await c.start().error == nil)
+
+        // (a)/(b) a superseded session: the session guard drops both, before `isCapturing` is even
+        // checked. `session - 1` is only a real prior session once a start has bumped it past zero.
+        c.connectionLost(since: Date(), session: c.session - 1)
+        #expect(api.forwarded.isEmpty)
+        #expect(!(try readLog(c)).contains("[FSD]"))
+        c.connectionRestored(at: Date(), session: c.session - 1)
+        #expect(api.forwarded.isEmpty)
+        #expect(!(try readLog(c)).contains("[FSD]"))
+
+        // (c) the CURRENT session, but no longer capturing: `stop()` does not bump `session`, so
+        // this reaches the `isCapturing` half of the guard instead. `stop()` also nils out
+        // `noticeSender`, so this stays crash-free only because the guard returns before the
+        // handler ever touches it.
+        _ = c.stop()
+        c.connectionLost(since: Date(), session: c.session)
+        #expect(api.forwarded.isEmpty)
+        #expect(!(try readLog(c)).contains("[FSD]"))
     }
 }

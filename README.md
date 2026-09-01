@@ -3,6 +3,8 @@
 Native macOS port of the Windows [DWMB Client](https://www.dontwallopmebro.com) 1.2.2.
 It watches your VATSIM connection for text messages addressed to your callsign and
 forwards them to the DWMB server, which DMs you on Discord.
+If the VATSIM connection goes quiet — Wi-Fi drop, sim hang, or logoff — DWMB
+DMs you that too, including when coverage was lost and when it came back.
 
 Apple Silicon, macOS 14 or later.
 

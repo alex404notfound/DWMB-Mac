@@ -97,6 +97,11 @@ public final class ClientController {
     @ObservationIgnored private var api: DWMBAPI?
     @ObservationIgnored private var capture: PacketCapturing?
     @ObservationIgnored private var pipeline: MessagePipeline?
+    @ObservationIgnored private var watchdog: ConnectionWatchdog?
+    @ObservationIgnored private var noticeSender: ConnectionNoticeSender?
+    @ObservationIgnored private let watchdogThreshold: Duration
+    @ObservationIgnored private let watchdogCheckInterval: Duration
+    @ObservationIgnored private let noticeRetryInterval: Duration
     @ObservationIgnored private let heartbeat = HeartbeatHandle()
 
     /// Incremented on every capture start. A stopped session's pipeline keeps draining its queue in
@@ -111,11 +116,17 @@ public final class ClientController {
     public init(logger: DWMBLogger = DWMBLogger(),
                 makeAPI: @escaping @Sendable (URL) -> DWMBAPI = { DWMBAPIClient(serverURL: $0) },
                 captureFactory: CaptureFactory = LivePcapCaptureFactory(),
-                heartbeatInterval: Duration = .seconds(55)) {
+                heartbeatInterval: Duration = .seconds(55),
+                watchdogThreshold: Duration = .seconds(30),
+                watchdogCheckInterval: Duration = .seconds(5),
+                noticeRetryInterval: Duration = .seconds(30)) {
         self.logger = logger
         self.makeAPI = makeAPI
         self.captureFactory = captureFactory
         self.heartbeatInterval = heartbeatInterval
+        self.watchdogThreshold = watchdogThreshold
+        self.watchdogCheckInterval = watchdogCheckInterval
+        self.noticeRetryInterval = noticeRetryInterval
     }
 
     /// A controller dropped without `stop()` (its window closed, a test finishing) must not leave an
@@ -271,10 +282,23 @@ public final class ClientController {
             Task { @MainActor in self?.applyForwardStatus(status, session: session) }
         }
         let capture = captureFactory.makeCapture(for: device)
+        // Session-scoped like the pipeline: the callbacks carry `session` and hop to the main
+        // actor, where connectionLost/Restored drop anything from a superseded or stopped session
+        // — the applyForwardStatus / captureFailed pattern.
+        let noticeSender = ConnectionNoticeSender(forwarder: APIForwarder(api: api, token: token),
+                                                  logger: logger, retryInterval: noticeRetryInterval)
+        let watchdog = ConnectionWatchdog(threshold: watchdogThreshold,
+                                          checkInterval: watchdogCheckInterval,
+                                          onLost: { [weak self] lastSeen in
+            Task { @MainActor in self?.connectionLost(since: lastSeen, session: session) }
+        }, onRestored: { [weak self] date in
+            Task { @MainActor in self?.connectionRestored(at: date, session: session) }
+        })
         forwardStatus = ForwardStatus()
         do {
             try capture.start(onPacket: { linkType, packet in
                 if let payload = PacketDecoder.tcpPayload(linkType: linkType, packet: packet) {
+                    watchdog.ping()
                     pipeline.ingest(payload: payload)
                 }
             }, onError: { [weak self] message in
@@ -283,10 +307,14 @@ public final class ClientController {
             })
         } catch {
             await pipeline.finish()
+            watchdog.stop()
+            noticeSender.stop()
             throw error
         }
         self.capture = capture
         self.pipeline = pipeline
+        self.watchdog = watchdog
+        self.noticeSender = noticeSender
         isCapturing = true
         // Set here rather than at the point of choice: assigning it earlier would leave a stale
         // adapter showing in the window after a `capture.start()` that threw.
@@ -324,6 +352,30 @@ public final class ClientController {
         // The user may have stopped between the reader dying and this hop landing; `stop()` would
         // then log "Client was not capturing.  Nothing to stop." for something they never did.
         if isCapturing { stop() }
+    }
+
+    /// Watchdog verdicts, delivered on the main actor. Both guards mirror `captureFailed`: the
+    /// session check drops a superseded session's watchdog, and `isCapturing` drops a callback
+    /// that was already hopping when the user stopped (stop() does not bump `session`).
+    ///
+    /// Internal rather than `private`, mirroring `applyForwardStatus`, so the guards below can be
+    /// tested directly instead of only through a real watchdog hop.
+    ///
+    /// `callsign` is read live rather than captured per-session: inputs are locked for the whole
+    /// life of a capture, so it cannot differ from the value the session started with.
+    func connectionLost(since lastSeen: Date, session: Int) {
+        guard session == self.session, isCapturing else { return }
+        let since = DWMBLogger.timestamp(lastSeen)
+        logger.log("[FSD] VATSIM connection lost — no FSD traffic since \(since)")
+        noticeSender?.send(FSDMessage(timestamp: lastSeen, sender: "DWMB", recipient: callsign,
+                                      message: "VATSIM connection lost — no FSD traffic since \(since)"))
+    }
+
+    func connectionRestored(at date: Date, session: Int) {
+        guard session == self.session, isCapturing else { return }
+        logger.log("[FSD] VATSIM connection restored.")
+        noticeSender?.send(FSDMessage(timestamp: date, sender: "DWMB", recipient: callsign,
+                                      message: "VATSIM connection restored at \(DWMBLogger.timestamp(date))"))
     }
 
     /// Port of `MainWindow.btnTest_Click`, which the shipping Windows client never reached: the
@@ -365,6 +417,12 @@ public final class ClientController {
         // duplicate forward is a duplicate Discord DM. Correctness wins; do not reorder this teardown.
         capture?.stop()
         capture = nil
+        // Torn down before the pipeline drain so the checker stops first; a lost/restored hop
+        // already in flight is dropped by the isCapturing guard in the handlers below.
+        watchdog?.stop()
+        watchdog = nil
+        noticeSender?.stop()
+        noticeSender = nil
         // Fire-and-forget on purpose: `stop()` is synchronous and returns Bool, per Windows
         // semantics. The `Task` holds the last strong reference to the pipeline, so it stays alive
         // until its queue has drained; a start that follows immediately builds a *new* pipeline, and

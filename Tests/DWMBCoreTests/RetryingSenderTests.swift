@@ -28,6 +28,23 @@ final class FakeForwarder: MessageForwarder, @unchecked Sendable {
     }
 }
 
+/// Rejects the first `rejectionsRemaining` calls with a permanent 404, then records successes.
+final class RejectingForwarder: MessageForwarder, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _rejectionsRemaining: Int
+    private var _sent: [FSDMessage] = []
+    init(rejections: Int) { _rejectionsRemaining = rejections }
+    var sent: [FSDMessage] { lock.lock(); defer { lock.unlock() }; return _sent }
+    func forward(_ message: FSDMessage) async throws {
+        let reject: Bool = {
+            lock.lock(); defer { lock.unlock() }
+            if _rejectionsRemaining > 0 { _rejectionsRemaining -= 1; return true }
+            _sent.append(message); return false
+        }()
+        if reject { throw DWMBError.backupRejected(status: 404, body: "Unknown Webhook") }
+    }
+}
+
 func notice(_ text: String) -> FSDMessage {
     FSDMessage(timestamp: Date(), sender: "DWMB", recipient: "BAW123", message: text)
 }
@@ -36,13 +53,13 @@ extension String {
     func occurrences(of needle: String) -> Int { components(separatedBy: needle).count - 1 }
 }
 
-@Suite(.serialized) @MainActor struct ConnectionNoticeSenderTests {
+@Suite(.serialized) @MainActor struct RetryingSenderTests {
 
-    func make(_ forwarder: FakeForwarder) -> (ConnectionNoticeSender, DWMBLogger) {
+    func make(_ forwarder: FakeForwarder) -> (RetryingSender, DWMBLogger) {
         let logger = DWMBLogger(fileURL: FileManager.default.temporaryDirectory
             .appendingPathComponent("dwmb-notice-\(UUID().uuidString).txt"))
-        return (ConnectionNoticeSender(forwarder: forwarder, logger: logger,
-                                       retryInterval: .milliseconds(10)), logger)
+        return (RetryingSender(forwarder: forwarder, logger: logger,
+                               retryInterval: .milliseconds(10)), logger)
     }
 
     func readLog(_ logger: DWMBLogger) -> String {
@@ -105,8 +122,8 @@ extension String {
         let logger = DWMBLogger(fileURL: FileManager.default.temporaryDirectory
             .appendingPathComponent("dwmb-notice-\(UUID().uuidString).txt"))
         defer { try? FileManager.default.removeItem(at: logger.fileURL) }
-        var sender: ConnectionNoticeSender? =
-            ConnectionNoticeSender(forwarder: forwarder, logger: logger, retryInterval: .milliseconds(10))
+        var sender: RetryingSender? =
+            RetryingSender(forwarder: forwarder, logger: logger, retryInterval: .milliseconds(10))
 
         sender?.send(notice("lost"))
         #expect(await waitUntil { forwarder.attempts >= 2 })
@@ -115,5 +132,42 @@ extension String {
         let after = forwarder.attempts
         try await Task.sleep(for: .milliseconds(200))
         #expect(forwarder.attempts == after)
+    }
+
+    /// The backup queue's log lines carry its own tag and noun; the notice lines are unchanged.
+    @Test func logTagAndItemNameAreConfigurable() async throws {
+        let forwarder = FakeForwarder()
+        forwarder.failuresRemaining = 1
+        let logger = DWMBLogger(fileURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent("dwmb-notice-\(UUID().uuidString).txt"))
+        let sender = RetryingSender(forwarder: forwarder, logger: logger, retryInterval: .milliseconds(10),
+                                    logTag: "BACKUP", itemName: "backup message")
+        defer { sender.stop(); try? FileManager.default.removeItem(at: logger.fileURL) }
+        sender.send(notice("wallop"))
+        // Bounded wait on the log line itself, not just forwarder.sent: the send succeeding and the
+        // "delivered" line landing are two different writes, and on a loaded machine the log write
+        // can lag behind. Matches the `waitUntil` used by every other cross-actor wait here.
+        #expect(await waitUntil { readLog(logger).contains("[BACKUP] Backup message delivered.") })
+        let log = readLog(logger)
+        #expect(log.occurrences(of: "[BACKUP] Could not deliver backup message yet (network down?) — will retry.") == 1)
+        #expect(log.occurrences(of: "[BACKUP] Backup message delivered.") == 1)
+    }
+
+    /// A deleted webhook answers 404 forever. Retrying that every 30 s is pointless; drop the item,
+    /// say why, and keep the queue moving.
+    @Test func aPermanentRejectionIsDroppedAndTheQueueContinues() async throws {
+        let forwarder = RejectingForwarder(rejections: 1)
+        let logger = DWMBLogger(fileURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent("dwmb-notice-\(UUID().uuidString).txt"))
+        let sender = RetryingSender(forwarder: forwarder, logger: logger, retryInterval: .milliseconds(10),
+                                    logTag: "BACKUP", itemName: "backup message")
+        defer { sender.stop(); try? FileManager.default.removeItem(at: logger.fileURL) }
+        sender.send(notice("first"))
+        sender.send(notice("second"))
+        #expect(await waitUntil { forwarder.sent.count == 1 })
+        #expect(forwarder.sent.map(\.message) == ["second"])
+        let log = readLog(logger)
+        #expect(log.occurrences(of: "[BACKUP] Discord rejected the message (HTTP 404) — dropped. Check backup.env (Help → Open Backup Config).") == 1)
+        #expect(!log.contains("will retry"))
     }
 }

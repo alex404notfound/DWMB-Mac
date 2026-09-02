@@ -64,7 +64,8 @@ final class FakeAPI: DWMBAPI, @unchecked Sendable {
     private var _entered = 0
     private var _forwarded: [FSDMessage] = []
     private var _forwardTokens: [String] = []
-    private var _heartbeatResult = true
+    private var _heartbeatResult: HeartbeatResult = .ok
+    private var _heartbeatGate: Gate?
     private var _heartbeats = 0
     private var _heartbeatTokens: [String] = []
     private var _deregisterResult = true
@@ -95,9 +96,16 @@ final class FakeAPI: DWMBAPI, @unchecked Sendable {
         get { locked { _forwardGate } }
         set { locked { _forwardGate = newValue } }
     }
-    var heartbeatResult: Bool {
+    var heartbeatResult: HeartbeatResult {
         get { locked { _heartbeatResult } }
         set { locked { _heartbeatResult = newValue } }
+    }
+    /// Parks `heartbeat` mid-flight, the way a real one sits in its 30 s timeout while the server
+    /// is down. Same shape as `forwardGate`: the gate is taken when the call is counted, the result
+    /// is read once it opens.
+    var heartbeatGate: Gate? {
+        get { locked { _heartbeatGate } }
+        set { locked { _heartbeatGate = newValue } }
     }
     var deregisterResult: Bool {
         get { locked { _deregisterResult } }
@@ -140,8 +148,13 @@ final class FakeAPI: DWMBAPI, @unchecked Sendable {
         if let error = noteForward(message, token) { throw error }
     }
 
-    func heartbeat(token: String) async -> Bool {
-        locked { _heartbeats += 1; _heartbeatTokens.append(token); return _heartbeatResult }
+    private func noteHeartbeat(_ token: String) -> Gate? {
+        locked { _heartbeats += 1; _heartbeatTokens.append(token); return _heartbeatGate }
+    }
+    /// Counted before the gate, like `forwardEntries`, so `heartbeats` sees parked calls too.
+    func heartbeat(token: String) async -> HeartbeatResult {
+        if let gate = noteHeartbeat(token) { await gate.wait() }
+        return heartbeatResult
     }
 
     func deregister(token: String) async throws -> Bool {
@@ -215,27 +228,48 @@ extension Result where Success == Void, Failure == DWMBError {
     let en0 = CaptureDevice(name: "en0", friendlyName: "Wi-Fi", description: nil, addresses: ["10.0.0.2"], isLoopback: false)
     let en1 = CaptureDevice(name: "en1", friendlyName: "Ethernet", description: nil, addresses: ["10.0.0.3"], isLoopback: false)
 
-    /// Each controller logs to its own temp file; every test deletes it in a `defer`, matching the
-    /// pattern MessagePipelineTests established. Watchdog/notice intervals default to the real
-    /// (long) values so the watchdog is inert in every test that is not about it.
+    /// Each controller logs to its own temp file and reads its own temp backup.env (so no test
+    /// ever touches the real one) with an EMPTY process environment, so a developer who exports
+    /// `DWMB_DISCORD_WEBHOOK_URL` for `swift run` does not hand every test a Discord channel it
+    /// never asked for; `removeLog` deletes both. Watchdog/notice intervals default to
+    /// the real (long) values so the watchdog is inert in every test that is not about it. The
+    /// registration-retry interval is short by default: it only runs in backup-only mode.
     func make(devices: [CaptureDevice], api: FakeAPI, capture: FakeCapture = FakeCapture(),
               primaryInterface: String? = nil,
               watchdogThreshold: Duration = .seconds(30),
               watchdogCheckInterval: Duration = .seconds(5),
-              noticeRetryInterval: Duration = .seconds(30)) -> ClientController {
-        let logger = DWMBLogger(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent("dwmb-ctl-\(UUID().uuidString).txt"))
+              noticeRetryInterval: Duration = .seconds(30),
+              localNotifier: MessageForwarder? = nil,
+              backupEnv: String? = nil,
+              discordSender: MessageForwarder? = nil,
+              registrationRetryInterval: Duration = .milliseconds(20),
+              processEnvironment: [String: String] = [:]) -> ClientController {
+        let stamp = UUID().uuidString
+        let logger = DWMBLogger(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent("dwmb-ctl-\(stamp).txt"))
+        let envURL = FileManager.default.temporaryDirectory.appendingPathComponent("dwmb-ctl-\(stamp).env")
+        if let backupEnv { try? Data(backupEnv.utf8).write(to: envURL) }
         let c = ClientController(logger: logger, makeAPI: { _ in api },
                                  captureFactory: FakeCaptureFactory(devices: devices, capture: capture,
                                                                     primaryInterface: primaryInterface),
                                  heartbeatInterval: .milliseconds(20),
                                  watchdogThreshold: watchdogThreshold,
                                  watchdogCheckInterval: watchdogCheckInterval,
-                                 noticeRetryInterval: noticeRetryInterval)
+                                 noticeRetryInterval: noticeRetryInterval,
+                                 localNotifier: localNotifier,
+                                 backupConfigURL: envURL,
+                                 makeDiscordSender: { _, _ in discordSender ?? (FakeForwarder() as MessageForwarder) },
+                                 registrationRetryInterval: registrationRetryInterval,
+                                 processEnvironment: processEnvironment)
         c.callsign = "BAW123"; c.registrationCode = "code1"
         return c
     }
 
-    func removeLog(_ c: ClientController) { try? FileManager.default.removeItem(at: c.logger.fileURL) }
+    func removeLog(_ c: ClientController) {
+        try? FileManager.default.removeItem(at: c.logger.fileURL)
+        try? FileManager.default.removeItem(at: c.backupConfigURL)
+    }
+
+    let webhookEnv = "DWMB_DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/1/secret-abc\nDWMB_DISCORD_USER_ID=42\n"
     func readLog(_ c: ClientController) throws -> String { try String(contentsOf: c.logger.fileURL, encoding: .utf8) }
 
     /// `btnTest_Click` was dead code in the Windows client — no XAML control is bound to it. Wired
@@ -502,8 +536,12 @@ extension Result where Success == Void, Failure == DWMBError {
         let api = FakeAPI(serverURL: URL(string: "https://x")!)
         let logger = DWMBLogger(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent("dwmb-ctl-\(UUID().uuidString).txt"))
         defer { try? FileManager.default.removeItem(at: logger.fileURL) }
+        let envURL = FileManager.default.temporaryDirectory.appendingPathComponent("dwmb-ctl-\(UUID().uuidString).env")
+        defer { try? FileManager.default.removeItem(at: envURL) }
         let c = ClientController(logger: logger, makeAPI: { url in seen.append(url); return api },
-                                 captureFactory: FakeCaptureFactory(devices: [en0], capture: FakeCapture()))
+                                 captureFactory: FakeCaptureFactory(devices: [en0], capture: FakeCapture()),
+                                 backupConfigURL: envURL,
+                                 processEnvironment: [:])
         c.callsign = "BAW123"; c.registrationCode = "x"; c.useTestServer = true
         _ = await c.start()
         #expect(seen.urls.map(\.absoluteString) == ["https://devapi.dontwallopmebro.com"])
@@ -752,7 +790,7 @@ extension Result where Success == Void, Failure == DWMBError {
 
     @Test func aFailedHeartbeatIsLogged() async throws {
         let api = FakeAPI(serverURL: URL(string: "https://x")!)
-        api.heartbeatResult = false
+        api.heartbeatResult = .unreachable("offline")
         let c = make(devices: [en0], api: api)
         defer { removeLog(c) }
         #expect(await c.start().error == nil)
@@ -1022,5 +1060,465 @@ extension Result where Success == Void, Failure == DWMBError {
         c.connectionLost(since: Date(), session: c.session)
         #expect(api.forwarded.isEmpty)
         #expect(!(try readLog(c)).contains("[FSD]"))
+    }
+
+    // MARK: Server-offline backup
+
+    /// The headline mid-flight case: a forward fails, the wallop still reaches the user through
+    /// both backup channels, the outage is announced once, and recovery is announced once.
+    @Test func aServerOutageDeliversWallopsViaBackupAndAlertsOnceEachWay() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let capture = FakeCapture()
+        let mac = FakeForwarder(), hook = FakeForwarder()
+        let c = make(devices: [en0], api: api, capture: capture, noticeRetryInterval: .milliseconds(10),
+                     localNotifier: mac, backupEnv: webhookEnv, discordSender: hook)
+        defer { removeLog(c) }
+
+        #expect(await c.start().error == nil)
+        #expect(c.serverStatus == .online)
+        #expect(c.backupState == .active(discord: true, mac: true, problem: nil))
+
+        api.forwardError = .api("[Message forwarding error] offline")
+        api.heartbeatResult = .unreachable("offline")           // the heartbeat agrees, so nothing flaps
+        capture.deliver("#TMEGLL_TWR:BAW123:contact me\r\n")
+        #expect(await waitUntil { mac.sent.count == 2 && hook.sent.count == 2 })
+        #expect(mac.sent.contains { $0.sender == "EGLL_TWR" && $0.message == "contact me" })
+        #expect(mac.sent.contains { $0.sender == "DWMB" && $0.recipient == "BAW123" && $0.message.hasPrefix("DWMB server unreachable since ") })
+        #expect(hook.sent.contains { $0.message == "contact me" })
+        #expect(hook.sent.contains { $0.message.hasPrefix("DWMB server unreachable since ") && $0.message.hasSuffix(" — wallops are being delivered by backup") })
+        #expect(c.forwardStatus == ForwardStatus(), "backup took the wallop: it is not a lost message")
+        if case .unreachable = c.serverStatus {} else { Issue.record("expected .unreachable, got \(c.serverStatus)") }
+        #expect(await waitUntil { (try? readLog(c))?.contains("[SERVER] Alert sent to Discord: yes") == true })
+        var log = try readLog(c)
+        #expect(log.contains("[FORWARD-ERROR] Server forward failed (EGLL_TWR > BAW123 ("))
+        #expect(log.contains("— delivering via backup"))
+        #expect(log.contains("[SERVER] DWMB server unreachable — "))
+        #expect(!log.contains("secret-abc"), "the webhook URL must never reach the log")
+
+        // Still down: another failure is not another alert.
+        capture.deliver("#TMEGLL_TWR:BAW123:again\r\n")
+        #expect(await waitUntil { mac.sent.count == 3 })
+        #expect(mac.sent.filter { $0.message.hasPrefix("DWMB server unreachable") }.count == 1)
+
+        // The server returns: the next wallop takes the server path and the "up" pair fires.
+        api.forwardError = nil
+        api.heartbeatResult = .ok
+        capture.deliver("#TMEGLL_TWR:BAW123:back\r\n")
+        #expect(await waitUntil { api.forwarded.contains { $0.message == "back" } })
+        #expect(await waitUntil { mac.sent.contains { $0.message.hasPrefix("DWMB server back online at ") } })
+        #expect(await waitUntil { hook.sent.contains { $0.message.hasPrefix("DWMB server back online at ") } })
+        #expect(c.serverStatus == .online)
+        #expect(await waitUntil { ((try? readLog(c)) ?? "").occurrences(of: "[SERVER] Alert sent to Discord: yes") == 2 })
+        log = try readLog(c)
+        #expect(log.contains("[SERVER] DWMB server back online."))
+        #expect(mac.sent.filter { $0.message.hasPrefix("DWMB server back online") }.count == 1)
+        _ = c.stop()
+        #expect(c.serverStatus == .idle && c.backupState == .idle)
+    }
+
+    /// The Wi-Fi-blip rule: when the "down" one-shot cannot reach Discord either, the later "up"
+    /// is not posted — otherwise every blip leaves a confusing server-down/back pair in the channel
+    /// next to the VATSIM lost/restored pair. The Mac banners still show both.
+    @Test func anUpAlertIsNotPostedToDiscordWhenTheDownAlertNeverGotThere() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let mac = FakeForwarder(), hook = FakeForwarder()
+        hook.failuresRemaining = 1                              // the one-shot "down" post fails
+        let c = make(devices: [en0], api: api, noticeRetryInterval: .milliseconds(10),
+                     localNotifier: mac, backupEnv: webhookEnv, discordSender: hook)
+        defer { removeLog(c) }
+        #expect(await c.start().error == nil)
+
+        api.heartbeatResult = .unreachable("offline")
+        #expect(await waitUntil { mac.sent.contains { $0.message.hasPrefix("DWMB server unreachable since ") } })
+        #expect(await waitUntil { (try? readLog(c))?.contains("[SERVER] Alert sent to Discord: no") == true })
+
+        api.heartbeatResult = .ok
+        #expect(await waitUntil { mac.sent.contains { $0.message.hasPrefix("DWMB server back online at ") } })
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(hook.attempts == 1, "\"up\" must not be posted when \"down\" never reached Discord")
+        #expect(hook.sent.isEmpty)
+        _ = c.stop()
+    }
+
+    /// Registered but the capture never started: the heartbeat still drives the "Server:" line,
+    /// but no alert is sent (there is no session to send from) and the channels were discarded.
+    @Test func heartbeatOutcomesDriveTheServerLineEvenWhenNotCapturing() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let mac = FakeForwarder()
+        let c = make(devices: [], api: api, localNotifier: mac)
+        defer { removeLog(c) }
+        #expect(await c.start().error == .noAdapter)
+        #expect(c.isRegistered && !c.isCapturing)
+        #expect(c.serverStatus == .online)
+        #expect(c.backupState == .idle, "a failed start discards its channels")
+
+        api.heartbeatResult = .unreachable("offline")
+        #expect(await waitUntil { if case .unreachable = c.serverStatus { return true }; return false })
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(mac.sent.isEmpty, "alerts are only sent while capturing")
+    }
+
+    @Test func backupConfigProblemsAreLoggedAndShownNotFatal() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let c = make(devices: [en0], api: api, backupEnv: "DWMB_DISCORD_WEBHOOK_URL=ftp://nope\n")
+        defer { removeLog(c) }
+        #expect(await c.start().error == nil)
+        #expect(c.backupState == .active(discord: false, mac: false,
+                                         problem: "DWMB_DISCORD_WEBHOOK_URL must be an absolute https:// URL"))
+        let log = try readLog(c)
+        #expect(log.contains("[BACKUP-CONFIG] DWMB_DISCORD_WEBHOOK_URL must be an absolute https:// URL"))
+        #expect(log.contains("[BACKUP] No Discord webhook configured (backup.env) — Mac notifications only."))
+        _ = c.stop()
+    }
+
+    @Test func aMissingBackupEnvGetsTheTemplateAndAConfiguredOneIsLogged() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let c = make(devices: [en0], api: api)
+        defer { removeLog(c) }
+        #expect(!FileManager.default.fileExists(atPath: c.backupConfigURL.path))
+        #expect(await c.start().error == nil)
+        #expect(try String(contentsOf: c.backupConfigURL, encoding: .utf8) == BackupConfig.template)
+        _ = c.stop()
+
+        let hook = FakeForwarder()
+        let c2 = make(devices: [en0], api: api, backupEnv: webhookEnv, discordSender: hook)
+        defer { removeLog(c2) }
+        #expect(await c2.start().error == nil)
+        #expect(c2.backupState == .active(discord: true, mac: false, problem: nil))
+        #expect(try readLog(c2).contains("[BACKUP] Loaded backup.env: Discord webhook configured, mention on"))
+        _ = c2.stop()
+    }
+
+    /// `swift run` development sets the webhook in the shell while a shipped app reads the file, so
+    /// the environment has to win — the rule `DWMB_SERVER_URL` already follows. This is also the
+    /// only test that passes a non-empty environment; every other one passes `[:]` so the
+    /// developer's own exported webhook cannot leak into it.
+    @Test func theProcessEnvironmentOverridesBackupEnv() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let hook = FakeForwarder()
+        let c = make(devices: [en0], api: api, discordSender: hook,          // no backup.env at all
+                     processEnvironment: ["DWMB_DISCORD_WEBHOOK_URL": "https://discord.com/api/webhooks/9/env-only"])
+        defer { removeLog(c) }
+        #expect(await c.start().error == nil)
+        #expect(c.backupState == .active(discord: true, mac: false, problem: nil))
+        _ = c.stop()
+    }
+
+    /// The session guards, called directly like `connectionLost` is: a superseded session's
+    /// outcome and a stopped session's outcome are both dropped before they can touch health.
+    @Test func serverOutcomesIgnoreASupersededOrStoppedSession() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let c = make(devices: [en0], api: api)
+        defer { removeLog(c) }
+        #expect(await c.start().error == nil)
+        c.serverOutcome(.unreachable("stale"), session: c.session - 1)
+        #expect(c.serverStatus == .online)
+        _ = c.stop()
+        c.serverOutcome(.unreachable("late"), session: c.session)
+        #expect(c.serverStatus == .idle)
+        #expect(!(try readLog(c)).contains("[SERVER]"))
+    }
+
+    /// `stop()` returns before its teardown when nothing is capturing, so the registered-but-idle
+    /// client (registration succeeded, capture did not) needs `deregister()` to reset health itself.
+    /// Without that it keeps publishing "Server: unreachable" while idle and unregistered, and the
+    /// stale `.offline` monitor carries into the next Start, where the first success would report a
+    /// recovery belonging to a session that is long gone.
+    @Test func deregisterResetsServerHealthSoTheNextStartCannotReportAStaleRecovery() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let c = make(devices: [], api: api)          // registers, then fails to capture
+        defer { removeLog(c) }
+        #expect(await c.start().error == .noAdapter)
+
+        // The heartbeat keeps ticking by design here, so it is what drives the line down.
+        api.heartbeatResult = .unreachable("offline")
+        #expect(await waitUntil { if case .unreachable = c.serverStatus { return true }; return false })
+
+        #expect(await c.deregister() == true)
+        #expect(c.serverStatus == .idle)
+
+        // The monitor is back to `unknown` and no heartbeat is left to drive it: a server that
+        // answers again must not announce a recovery for the outage that ended with the session.
+        api.heartbeatResult = .ok
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(c.serverStatus == .idle)
+        #expect(!(try readLog(c)).contains("[SERVER] DWMB server back online."))
+    }
+
+    let unreachableAtStart = DWMBError.serverUnreachable(detail: "Target=https://x/api/v1/register; HTTP=0; ErrorMessage=offline; ResponseSnippet=")
+
+    /// Scenario 1 end to end: down at Start → backup-only capture, wallops via backup, the loop
+    /// registers when the server returns, and forwarding switches to the server.
+    @Test func aServerDownAtStartCapturesInBackupOnlyModeThenRegistersWhenItReturns() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        api.registerResult = .failure(unreachableAtStart)
+        let capture = FakeCapture()
+        let mac = FakeForwarder()
+        let c = make(devices: [en0], api: api, capture: capture, localNotifier: mac)
+        defer { removeLog(c) }
+
+        #expect(await c.start().error == nil)
+        #expect(c.isBackupOnly && c.isCapturing && !c.isRegistered && c.inputsLocked && capture.started)
+        if case .unreachable = c.serverStatus {} else { Issue.record("expected .unreachable, got \(c.serverStatus)") }
+        #expect(await waitUntil { mac.sent.contains { $0.message.hasPrefix("DWMB server unreachable since ") } })
+        var log = try readLog(c)
+        #expect(log.contains("[DWMB_API_ERROR] - Server unreachable at start: Target=https://x/api/v1/register; HTTP=0"))
+        #expect(log.contains("[REGISTER] Capturing in backup-only mode; retrying registration every 0.02 s."))
+
+        capture.deliver("#TMEGLL_TWR:BAW123:contact me\r\n")
+        #expect(await waitUntil { mac.sent.contains { $0.message == "contact me" } })
+        #expect(api.forwarded.isEmpty, "no registration, so nothing may be sent to the server")
+        #expect(c.forwardStatus == ForwardStatus())
+        #expect(await waitUntil { api.registerCalls >= 3 })          // the loop is trying
+        #expect(!c.isRegistered)
+
+        api.registerResult = .success(RegistrationResponse(token: "srv2", callsign: "BAW123", discordId: 7, discordName: "p"))
+        #expect(await waitUntil { c.isRegistered })
+        #expect(!c.isBackupOnly && c.inputsLocked && c.isCapturing)
+        #expect(c.serverStatus == .online)
+        #expect(await waitUntil { mac.sent.contains { $0.message.hasPrefix("DWMB server back online at ") } })
+        #expect(await waitUntil { api.heartbeats >= 1 })
+        #expect(api.heartbeatTokens.allSatisfy { $0 == "srv2" })
+
+        capture.deliver("#TMEGLL_TWR:BAW123:via server\r\n")
+        #expect(await waitUntil { api.forwarded.contains { $0.message == "via server" } })
+        #expect(api.forwardTokens.last == "srv2")
+        log = try readLog(c)
+        #expect(log.contains("[REGISTER] Registration succeeded — forwarding through the server again."))
+
+        let calls = api.registerCalls                                 // the loop ended with success
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(api.registerCalls == calls)
+        _ = c.stop()
+    }
+
+    /// Scenario 5: nothing to deliver through, so Start fails the way it always has — no capture,
+    /// no lock, no loop.
+    @Test func aServerDownAtStartWithNoBackupChannelFailsAsToday() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        api.registerResult = .failure(unreachableAtStart)
+        let capture = FakeCapture()
+        let c = make(devices: [en0], api: api, capture: capture)
+        defer { removeLog(c) }
+        #expect(await c.start().error == unreachableAtStart)
+        #expect(!c.isCapturing && !c.isBackupOnly && !c.inputsLocked && !capture.started)
+        #expect(c.backupState == .idle)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(api.registerCalls == 1, "no re-registration loop without a capture")
+    }
+
+    /// A typo in the code is a 4xx, never an outage: backup mode must not hide it.
+    @Test func aRejectedRegistrationNeverStartsBackupMode() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        api.registerResult = .failure(.registrationFailed(detail: "Target=x; HTTP=401"))
+        let mac = FakeForwarder()
+        let c = make(devices: [en0], api: api, localNotifier: mac)
+        defer { removeLog(c) }
+        #expect(await c.start().error == .registrationFailed(detail: "Target=x; HTTP=401"))
+        #expect(!c.isCapturing && !c.isBackupOnly && !c.inputsLocked)
+        #expect(mac.sent.isEmpty)
+    }
+
+    /// Backup-only Start whose capture then fails: no alert, no loop, inputs unlocked (there is
+    /// no registration to protect), and the capture error is what the user sees.
+    @Test func aBackupOnlyStartWhoseCaptureFailsCleansUp() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        api.registerResult = .failure(unreachableAtStart)
+        let mac = FakeForwarder()
+        let c = make(devices: [], api: api, localNotifier: mac)
+        defer { removeLog(c) }
+        #expect(await c.start().error == .noAdapter)
+        #expect(!c.isCapturing && !c.isBackupOnly && !c.inputsLocked)
+        #expect(c.serverStatus == .idle && c.backupState == .idle)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(mac.sent.isEmpty)
+        #expect(api.registerCalls == 1)
+    }
+
+    /// The server forgot us (heartbeat 4xx): demote, keep delivering through backup, re-register.
+    @Test func aRejectedHeartbeatDemotesToBackupOnlyAndReRegisters() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let capture = FakeCapture()
+        let mac = FakeForwarder()
+        let c = make(devices: [en0], api: api, capture: capture, localNotifier: mac)
+        defer { removeLog(c) }
+        #expect(await c.start().error == nil)
+        #expect(await waitUntil { api.heartbeats >= 1 })
+
+        api.registerResult = .failure(unreachableAtStart)            // hold the loop off for now
+        api.heartbeatResult = .rejected(status: 401)
+        #expect(await waitUntil { !c.isRegistered })
+        #expect(c.isBackupOnly && c.isCapturing && c.inputsLocked)
+        #expect(await waitUntil { c.serverStatus != .online })        // pending, or unreachable once the loop fails
+        #expect(try readLog(c).contains("[REGISTER] Server no longer recognises this registration (HTTP 401) — re-registering."))
+
+        capture.deliver("#TMEGLL_TWR:BAW123:while forgotten\r\n")
+        #expect(await waitUntil { mac.sent.contains { $0.message == "while forgotten" } })
+        #expect(!api.forwarded.contains { $0.message == "while forgotten" })
+        #expect(c.forwardStatus == ForwardStatus())
+
+        api.heartbeatResult = .ok
+        api.registerResult = .success(RegistrationResponse(token: "srv3", callsign: "BAW123", discordId: 7, discordName: "p"))
+        #expect(await waitUntil { c.isRegistered })
+        #expect(!c.isBackupOnly)
+        #expect(await waitUntil { c.serverStatus == .online })
+        #expect(api.registerCalls >= 2)
+        _ = c.stop()
+    }
+
+    /// The same demotion from the forward path: a 4xx on a wallop. The wallop still reaches backup.
+    @Test func aRejectedForwardWhileRegisteredDemotesToo() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let capture = FakeCapture()
+        let mac = FakeForwarder()
+        let c = make(devices: [en0], api: api, capture: capture, localNotifier: mac)
+        defer { removeLog(c) }
+        #expect(await c.start().error == nil)
+
+        api.registerResult = .failure(unreachableAtStart)
+        api.forwardError = .forwardRejected(status: 403, body: "unknown token")
+        capture.deliver("#TMEGLL_TWR:BAW123:contact me\r\n")
+        #expect(await waitUntil { !c.isRegistered })
+        #expect(c.isBackupOnly)
+        #expect(await waitUntil { mac.sent.contains { $0.message == "contact me" } })
+        #expect(c.forwardStatus == ForwardStatus(), "backup took it")
+        #expect(try readLog(c).contains("[REGISTER] Server no longer recognises this registration (HTTP 403) — re-registering."))
+        _ = c.stop()
+    }
+
+    /// A rejected registration in the loop (server mid-restart, or the code revoked) keeps the
+    /// loop alive and logs once per distinct reason.
+    @Test func theRetryLoopLogsARejectionOnceAndKeepsTrying() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        api.registerResult = .failure(unreachableAtStart)
+        let c = make(devices: [en0], api: api, localNotifier: FakeForwarder())
+        defer { removeLog(c) }
+        #expect(await c.start().error == nil)
+
+        api.registerResult = .failure(.registrationFailed(detail: "Target=x; HTTP=401"))
+        #expect(await waitUntil { (try? readLog(c))?.contains("[REGISTER] Registration rejected: Target=x; HTTP=401 — will keep retrying.") == true })
+        #expect(await waitUntil { c.serverStatus == .registrationPending })
+        let seen = api.registerCalls
+        #expect(await waitUntil { api.registerCalls >= seen + 3 })
+        #expect(try readLog(c).occurrences(of: "[REGISTER] Registration rejected: Target=x; HTTP=401 — will keep retrying.") == 1)
+        #expect(c.isBackupOnly && !c.isRegistered)
+        _ = c.stop()
+    }
+
+    @Test func deregisterInBackupOnlyModeStopsAndUnlocksWithoutCallingTheServer() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        api.registerResult = .failure(unreachableAtStart)
+        let capture = FakeCapture()
+        let c = make(devices: [en0], api: api, capture: capture, localNotifier: FakeForwarder())
+        defer { removeLog(c) }
+        #expect(await c.start().error == nil)
+        #expect(c.isBackupOnly)
+        #expect(await c.deregister() == true)
+        #expect(!c.isCapturing && !c.isBackupOnly && !c.inputsLocked && !c.isRegistered && capture.stopped)
+        #expect(api.deregisteredWith.isEmpty)
+        #expect(try readLog(c).contains("Client was capturing in backup-only mode; there is no server registration to remove."))
+        let calls = api.registerCalls
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(api.registerCalls == calls, "deregister ends the retry loop")
+    }
+
+    @Test func stopEndsTheRegistrationRetryLoop() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        api.registerResult = .failure(unreachableAtStart)
+        let c = make(devices: [en0], api: api, localNotifier: FakeForwarder())
+        defer { removeLog(c) }
+        #expect(await c.start().error == nil)
+        #expect(await waitUntil { api.registerCalls >= 3 })
+        #expect(c.stop() == true)
+        #expect(!c.isBackupOnly && c.serverStatus == .idle)
+        // The backup-only Start locked the inputs without a registration behind them, so Stop must
+        // hand them back. Otherwise the only way out is Deregister, which cannot help here.
+        #expect(!c.inputsLocked, "Stop must unlock inputs it locked for a registration that never existed")
+        // And Deregister is honest about it: it refuses (there is nothing to remove) without
+        // leaving the user with disabled fields and a "DM the bot with remove" alert.
+        #expect(await c.deregister() == false)
+        #expect(!c.inputsLocked, "a refused deregister must not re-lock or keep the fields stuck")
+        #expect(api.deregisteredWith.isEmpty, "there was never a registration to remove")
+        try await Task.sleep(for: .milliseconds(50))                 // let a call in flight land
+        let calls = api.registerCalls
+        try await Task.sleep(for: .milliseconds(200))                // ~10 nominal intervals
+        #expect(api.registerCalls == calls)
+    }
+
+    /// A heartbeat parked in its timeout while the server is down lands after `stop()`. Without a
+    /// cancellation check after the await it drives the freshly reset monitor `unknown -> offline`:
+    /// an outage logged after "FSD packet capture stopped.", a window reading "unreachable" while
+    /// idle, and the next Start's first success announced as a recovery.
+    @Test func aHeartbeatLandingAfterStopCannotReArmServerHealth() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let c = make(devices: [en0], api: api, localNotifier: FakeForwarder())
+        defer { removeLog(c) }
+        #expect(await c.start().error == nil)
+
+        // Install the gate right after a beat has landed, so the next one enters a full interval
+        // later and cannot race the two assignments below.
+        let landed = api.heartbeats
+        #expect(await waitUntil { api.heartbeats > landed })
+        let gate = Gate()
+        api.heartbeatGate = gate
+        api.heartbeatResult = .unreachable("offline")
+        let parked = api.heartbeats
+        #expect(await waitUntil { api.heartbeats > parked })          // it is in the gate now
+
+        #expect(c.stop() == true)
+        gate.open()                                                   // the stale result lands
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(c.serverStatus == .idle, "a stopped session must not be driven offline by a stale heartbeat")
+        #expect(!(try readLog(c)).contains("[SERVER] DWMB server unreachable"))
+    }
+
+    /// Mirrors theHeartbeatDiesWithTheController: a controller dropped mid-backup-mode must not
+    /// leave a loop registering against the server for the life of the process.
+    @Test func theRegistrationRetryLoopDiesWithTheController() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        api.registerResult = .failure(unreachableAtStart)
+        var c: ClientController? = make(devices: [en0], api: api, localNotifier: FakeForwarder())
+        let logURL = c!.logger.fileURL, envURL = c!.backupConfigURL
+        defer { try? FileManager.default.removeItem(at: logURL); try? FileManager.default.removeItem(at: envURL) }
+        #expect(await c!.start().error == nil)
+        #expect(await waitUntil { api.registerCalls >= 2 })
+        c = nil
+        try await Task.sleep(for: .milliseconds(50))
+        let calls = api.registerCalls
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(api.registerCalls == calls)
+    }
+
+    /// A registration held from an EARLIER Start survives into backup-only mode: Start #1 registered
+    /// and then failed to capture, so the server still knows this client when Start #2 finds the
+    /// server down. Deregister must therefore still remove it through the server, and the "Server:"
+    /// line must say "registration pending" while wallops are on backup — even though the held
+    /// registration's own heartbeat is answering.
+    @Test func backupOnlyStartWhileStillRegisteredKeepsTheRegistrationHonest() async throws {
+        let api = FakeAPI(serverURL: URL(string: "https://x")!)
+        let capture = FakeCapture()
+        capture.startError = .capture("denied")
+        let mac = FakeForwarder()
+        let c = make(devices: [en0], api: api, capture: capture, localNotifier: mac)
+        defer { removeLog(c) }
+        #expect(await c.start().error == .capture("denied"))
+        #expect(c.isRegistered && !c.isCapturing)
+
+        capture.startError = nil
+        api.registerResult = .failure(unreachableAtStart)
+        api.heartbeatResult = .unreachable("offline")
+        #expect(await c.start().error == nil)
+        #expect(c.isBackupOnly && c.isRegistered && c.isCapturing)
+        #expect(await waitUntil { if case .unreachable = c.serverStatus { return true }; return false })
+
+        // The held registration's heartbeat says the server answers again (registration itself is
+        // still unreachable, so the loop keeps failing): wallops are on backup, so the line must
+        // say pending rather than online.
+        api.heartbeatResult = .ok
+        #expect(await waitUntil { c.serverStatus == .registrationPending })
+
+        #expect(await c.deregister() == true)
+        #expect(api.deregisteredWith == ["code1"], "the Start #1 registration is live server-side and must be removed")
+        #expect(!c.isRegistered && !c.isBackupOnly && !c.isCapturing && !c.inputsLocked)
     }
 }

@@ -5,3 +5,7 @@ dist/
 .DS_Store
 .superpowers/
 docs/
+
+# Backup credentials live in ~/Library/Application Support; never commit a copy
+backup.env
+*.env

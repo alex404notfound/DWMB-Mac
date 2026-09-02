@@ -17,11 +17,17 @@ public struct RegistrationResponse: Decodable, Equatable, Sendable {
     }
 }
 
+public enum HeartbeatResult: Equatable, Sendable {
+    case ok
+    case rejected(status: Int)
+    case unreachable(String)
+}
+
 public protocol DWMBAPI: Sendable {
     var serverURL: URL { get }
     func register(token: String, callsign: String) async throws -> RegistrationResponse
     func forward(_ message: FSDMessage, token: String) async throws
-    func heartbeat(token: String) async -> Bool
+    func heartbeat(token: String) async -> HeartbeatResult
     func deregister(token: String) async throws -> Bool
     func testConnection() async -> Bool
 }
@@ -55,13 +61,15 @@ public final class DWMBAPIClient: DWMBAPI {
         do {
             (data, response) = try await perform(req)
         } catch {
-            throw DWMBError.registrationFailed(detail: "Target=\(target); HTTP=0; ErrorMessage=\(error.localizedDescription); ResponseSnippet=")
+            throw DWMBError.serverUnreachable(detail: "Target=\(target); HTTP=0; ErrorMessage=\(error.localizedDescription); ResponseSnippet=")
         }
         let snippet = Self.snippet(data)
         let statusText = HTTPURLResponse.localizedString(forStatusCode: response.statusCode)
+        let detail = "Target=\(target); HTTP=\(response.statusCode) \(statusText); ErrorMessage=; ResponseSnippet=\(snippet)"
+        if response.statusCode >= 500 { throw DWMBError.serverUnreachable(detail: detail) }
         guard (200..<300).contains(response.statusCode),
               let decoded = try? JSONDecoder().decode(RegistrationResponse.self, from: data) else {
-            throw DWMBError.registrationFailed(detail: "Target=\(target); HTTP=\(response.statusCode) \(statusText); ErrorMessage=; ResponseSnippet=\(snippet)")
+            throw DWMBError.registrationFailed(detail: detail)
         }
         if decoded.discordId == 0 {
             throw DWMBError.registrationFailed(detail: "Registration succeeded but DiscordId was 0 (Discord user not found/linked).")
@@ -82,13 +90,22 @@ public final class DWMBAPIClient: DWMBAPI {
         do { (data, response) = try await perform(req) }
         catch { throw DWMBError.api("[Message forwarding error] \(error.localizedDescription)") }
         guard (200..<300).contains(response.statusCode) else {
-            throw DWMBError.api("[Message forwarding error] \(String(decoding: data, as: UTF8.self))")
+            let body = String(decoding: data, as: UTF8.self)
+            if Self.isRejection(response.statusCode) {
+                throw DWMBError.forwardRejected(status: response.statusCode, body: body)
+            }
+            throw DWMBError.api("[Message forwarding error] \(body)")
         }
     }
 
-    public func heartbeat(token: String) async -> Bool {
+    public func heartbeat(token: String) async -> HeartbeatResult {
         let req = request(path: Self.heartbeatPath, method: "GET", query: [URLQueryItem(name: "token", value: token)])
-        return await succeeds(req)
+        let response: HTTPURLResponse
+        do { (_, response) = try await perform(req) }
+        catch { return .unreachable(error.localizedDescription) }
+        if (200..<300).contains(response.statusCode) { return .ok }
+        if Self.isRejection(response.statusCode) { return .rejected(status: response.statusCode) }
+        return .unreachable("HTTP \(response.statusCode) \(HTTPURLResponse.localizedString(forStatusCode: response.statusCode))")
     }
 
     public func deregister(token: String) async throws -> Bool {
@@ -103,6 +120,10 @@ public final class DWMBAPIClient: DWMBAPI {
     }
 
     // MARK: Helpers
+
+    /// The one rule every endpoint uses: a 4xx other than 429 is the server saying no; anything
+    /// else that is not a success is the server (or the path to it) being unavailable.
+    static func isRejection(_ status: Int) -> Bool { (400..<500).contains(status) && status != 429 }
 
     /// Joins `serverURL` and `path` the one way both the real requests and the
     /// error-detail `Target=` strings are built, so the two can never disagree.

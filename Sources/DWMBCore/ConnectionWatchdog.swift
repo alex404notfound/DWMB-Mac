@@ -42,7 +42,7 @@ public final class ConnectionWatchdog: @unchecked Sendable {
     }
 
     /// A watchdog dropped mid-session must not leave its checker running — mirrors
-    /// `HeartbeatHandle` / `PacketCapture.deinit { stop() }`.
+    /// `TaskHandle` / `PacketCapture.deinit { stop() }`.
     deinit { stop() }
 
     public func ping(at date: Date = Date()) {

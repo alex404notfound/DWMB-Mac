@@ -116,6 +116,8 @@ struct MainView: View {
             .frame(width: 470)
 
             statusRow
+            serverRow
+            backupRow
             activityRow
 
             HStack {
@@ -246,6 +248,74 @@ struct MainView: View {
         return statusField(spec.text, foreground: spec.foreground, background: spec.background, help: spec.help)
     }
 
+    /// Server-path health — the meaning the red status box used to carry. Always present so the
+    /// window never reflows; red only while wallops are on backup.
+    private var serverRow: some View {
+        // A session with neither channel configured has nothing to deliver through, so the outage
+        // lines must not promise a backup that does not exist — that is the one moment the claim is
+        // read as reassurance. Same red: it is still the bad news, only truthfully worded.
+        let backup: String
+        if case .active(false, false, _) = controller.backupState {
+            backup = " — no backup channel"
+        } else {
+            backup = " — backup delivery active"
+        }
+        let spec: (text: String, alert: Bool, help: String)
+        switch controller.serverStatus {
+        case .idle:
+            spec = ("Server: —", false, "Whether the DWMB server is accepting this client's messages.")
+        case .online:
+            spec = ("Server: online", false, "Messages are forwarded through the DWMB server.")
+        case .unreachable(let since):
+            spec = ("Server: unreachable since \(DWMBLogger.timestamp(since))\(backup)", true,
+                    "The DWMB server is not answering. Wallops are delivered by the backup channels below until it is back.")
+        case .registrationPending:
+            spec = ("Server: reachable, registration pending\(backup)", true,
+                    "The server answers but does not know this client. Registration is retried automatically; wallops use backup meanwhile.")
+        }
+        return captionRow(spec.text, alert: spec.alert, help: spec.help)
+    }
+
+    /// Which backup channels this session has. `Backup: —` when idle, for the same no-reflow reason.
+    private var backupRow: some View {
+        let spec: (text: String, alert: Bool)
+        switch controller.backupState {
+        case .idle:
+            spec = ("Backup: —", false)
+        case .active(let discord, let mac, let problem):
+            // Split in two so the problem form can use the short name alone: appended to the long
+            // one it said "backup.env" twice and pushed the actual problem into the middle of the
+            // line — exactly what `.truncationMode(.middle)` below eats first.
+            let channels: String, why: String
+            switch (discord, mac) {
+            case (true, true): channels = "Discord + Mac"; why = ""
+            case (true, false): channels = "Discord only"; why = ""
+            case (false, true): channels = "Mac only"; why = " (no Discord webhook in backup.env)"
+            case (false, false): channels = "none"; why = " — no Discord webhook in backup.env, Mac notifications unavailable"
+            }
+            if let problem {
+                spec = ("Backup: \(channels) — backup.env: \(problem)", true)
+            } else {
+                spec = ("Backup: \(channels)\(why)", !discord && !mac)
+            }
+        }
+        return captionRow(spec.text, alert: spec.alert,
+                          help: "Where wallops go when the server is unreachable. Configure in backup.env (Help → Open Backup Config).")
+    }
+
+    private func captionRow(_ text: String, alert: Bool, help: String) -> some View {
+        HStack {
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(alert ? Color.red : Color.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer()
+        }
+        .frame(width: 470, height: 14)
+        .help(help)
+    }
+
     private func statusField(_ text: String, good: Bool, help: String) -> some View {
         statusField(text,
                     foreground: good ? .wpfGreen : .statusIdleText,
@@ -294,12 +364,32 @@ struct MainView: View {
             alert = .captureAccessNeeded(detail: detail)
             return
         }
+        // Asked here, not at launch (same rule as the capture-access prompt), and not awaited:
+        // the system dialog must not hold up registration.
+        Task { await MacNotifier.requestAuthorization(logger: controller.logger) }
         // No view-local busy flag: `controller.isStarting` covers the whole call, including the
         // stretch where it is suspended waiting for the adapter sheet.
-        if case .failure(let error) = await controller.start() {
+        switch await controller.start() {
+        case .failure(let error):
             alert = .message(title: "DWMB - Error",
                              body: error.errorDescription ?? "Unknown error during startup.")
+        case .success where controller.isBackupOnly:
+            // Success, but a degraded one the user must know about. One alert slot, one alert:
+            // a backup-only start returns .success, so this never competes with an error.
+            alert = .message(title: "DWMB - Backup Mode", body: backupModeMessage)
+        case .success:
+            break
         }
+    }
+
+    private var backupModeMessage: String {
+        let channels: String
+        if case .active(let discord, _, _) = controller.backupState, discord {
+            channels = "Discord + Mac notifications"
+        } else {
+            channels = "Mac notifications only"
+        }
+        return "The DWMB server could not be reached. Capturing anyway — wallops will be delivered by \(channels) until it is back. Registration is retried automatically."
     }
 
     /// `btnStop_Click`.
@@ -322,12 +412,17 @@ struct MainView: View {
     /// *both* failure paths, whereas MAYDAY adds nothing the log does not already keep — and
     /// `deregister() -> Bool` cannot tell the two paths apart anyway.
     private func deregister() async {
+        // stop() clears isBackupOnly, so the mode is read before the call. A registration held
+        // from an earlier Start still goes through the server as usual, so both flags are checked.
+        let wasBackupOnly = controller.isBackupOnly && !controller.isRegistered
         localActivity = .deregistering
         await letTheWindowDraw()
         let ok = await controller.deregister()
         localActivity = nil
         if ok {
-            alert = .message(title: "DWMB", body: "Successfully deregistered and stopped capturing!")
+            alert = .message(title: "DWMB", body: wasBackupOnly
+                             ? "Stopped capturing. There was no server registration to remove."
+                             : "Successfully deregistered and stopped capturing!")
         } else {
             alert = .message(title: "DWMB - Error",
                              body: "De-registration failed.\nYou need to DM the bot with 'remove'!!")

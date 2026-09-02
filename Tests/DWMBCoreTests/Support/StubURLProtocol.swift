@@ -1,4 +1,12 @@
 import Foundation
+import Testing
+
+/// The stub's `recorded`/`responder` below are process-global statics, so two suites driving
+/// `StubURLProtocol` concurrently would corrupt each other's recordings and canned responses.
+/// Every suite that uses `StubURLProtocol` nests under this parent instead of being a top-level
+/// `@Suite`; Swift Testing's `.serialized` trait is recursive, so applying it here serializes all
+/// nested suites relative to each other while unrelated suites elsewhere keep running in parallel.
+@Suite(.serialized) enum StubURLProtocolSuites {}
 
 /// Captures every request made through a URLSession and returns a canned response.
 final class StubURLProtocol: URLProtocol {

@@ -4,7 +4,9 @@ Native macOS port of the Windows [DWMB Client](https://www.dontwallopmebro.com) 
 It watches your VATSIM connection for text messages addressed to your callsign and
 forwards them to the DWMB server, which DMs you on Discord.
 If the VATSIM connection goes quiet — Wi-Fi drop, sim hang, or logoff — DWMB
-DMs you that too, including when coverage was lost and when it came back.
+DMs you that too, including when coverage was lost and when it came back. And if
+the DWMB server itself is unreachable, wallops keep arriving through a Mac
+notification and, optionally, a Discord webhook of your own.
 
 Apple Silicon, macOS 14 or later.
 
@@ -27,6 +29,39 @@ to choose. It only asks if it cannot work out which adapter that is. The window 
 the adapter it selected; if messages never arrive, check that line first.
 
 Log file: `~/Library/Application Support/DontWallopMeBro/log.txt` (Help → Open Log File).
+
+## Backup delivery when the server is down
+
+If the DWMB server cannot be reached, DWMB keeps delivering wallops through two
+backup channels, and tells you once when the server goes down and once when it
+is back:
+
+- **Mac notification banners** — macOS asks for permission the first time you
+  press Start.
+- **A Discord webhook you own** — optional. Create a private server, then in any
+  channel: Edit Channel → Integrations → Webhooks → New Webhook → Copy Webhook URL.
+
+Put the URL in `~/Library/Application Support/DontWallopMeBro/backup.env`
+(Help → Open Backup Config creates the file with a commented template):
+
+```
+DWMB_DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
+DWMB_DISCORD_USER_ID=123456789012345678
+```
+
+The user ID is optional; with it, backup messages @mention you so your phone
+pings (Discord Settings → Advanced → Developer Mode, then right-click yourself →
+Copy User ID). Keep the file private (`chmod 600`): anyone with the URL can post
+to that channel. Edits take effect on the next Start.
+
+If the server is already down when you press Start, DWMB starts capturing anyway
+in backup-only mode and registers automatically once the server is back. The
+"Server:" and "Backup:" lines under the status boxes show what is happening. The
+red "Forwarding: N failed" box counts only wallops that no channel could take.
+
+Running from source (`swift run`) has no app bundle, so there are no banners;
+set `DWMB_DISCORD_WEBHOOK_URL` / `DWMB_DISCORD_USER_ID` in the environment
+instead, which overrides the file.
 
 ## Uninstall
 
@@ -57,7 +92,7 @@ outside the default search paths, and plain `swift test` fails with
 `no such module 'Testing'`.
 
 Server overrides for development: `DWMB_SERVER_URL`, `DWMB_SERVER_URL_DEV` (https only,
-except for localhost).
+except for localhost). Backup overrides: `DWMB_DISCORD_WEBHOOK_URL`, `DWMB_DISCORD_USER_ID`.
 
 ## Differences from the Windows client
 

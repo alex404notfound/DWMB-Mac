@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import DWMBCore
 
+extension StubURLProtocolSuites {
 @Suite(.serialized) struct DWMBAPIClientTests {
     let base = URL(string: "https://api.example.test")!
     func client() -> DWMBAPIClient { DWMBAPIClient(serverURL: base, configuration: StubURLProtocol.configuration()) }
@@ -86,9 +87,38 @@ import Testing
     @Test func heartbeatAndTestReportSuccess() async throws {
         StubURLProtocol.reset { req in (req.url!.path.hasSuffix("/test") ? 200 : 503, Data()) }
         #expect(await client().testConnection() == true)
-        #expect(await client().heartbeat(token: "srv-token") == false)
+        #expect(await client().heartbeat(token: "srv-token") == .unreachable("HTTP 503 service unavailable"))
         let hb = try #require(StubURLProtocol.recorded.last)
         #expect(hb.url.absoluteString == "https://api.example.test/api/v1/heartbeat?token=srv-token")
+    }
+
+    @Test func heartbeatClassifiesOkRejectedAndUnreachable() async {
+        StubURLProtocol.reset { _ in (200, Data()) }
+        #expect(await client().heartbeat(token: "t") == .ok)
+        StubURLProtocol.reset { _ in (401, Data("expired".utf8)) }
+        #expect(await client().heartbeat(token: "t") == .rejected(status: 401))
+        StubURLProtocol.reset { _ in (429, Data()) }
+        #expect(await client().heartbeat(token: "t") == .unreachable("HTTP 429 \(HTTPURLResponse.localizedString(forStatusCode: 429))"))   // Foundation says "client error" for 429; do not hard-code it
+    }
+
+    /// A dead server (or a proxy in front of one) is an outage, not a bad code.
+    @Test func registerThrowsServerUnreachableOn5xx() async {
+        StubURLProtocol.reset { _ in (503, Data("down".utf8)) }
+        await #expect(throws: DWMBError.serverUnreachable(detail: "Target=https://api.example.test/api/v1/register; HTTP=503 service unavailable; ErrorMessage=; ResponseSnippet=down")) {
+            try await client().register(token: "abc", callsign: "BAW123")
+        }
+    }
+
+    @Test func forwardThrowsForwardRejectedOn4xxButNotOn429() async {
+        let m = FSDMessage(timestamp: Date(), sender: "A", recipient: "B", message: "c")
+        StubURLProtocol.reset { _ in (403, Data("unknown token".utf8)) }
+        await #expect(throws: DWMBError.forwardRejected(status: 403, body: "unknown token")) {
+            try await client().forward(m, token: "t")
+        }
+        StubURLProtocol.reset { _ in (429, Data("slow down".utf8)) }
+        await #expect(throws: DWMBError.api("[Message forwarding error] slow down")) {
+            try await client().forward(m, token: "t")
+        }
     }
 
     @Test func deregisterUsesDeleteAndChecksOkBody() async throws {
@@ -100,4 +130,5 @@ import Testing
         StubURLProtocol.reset { _ in (200, Data("nope".utf8)) }
         #expect(try await client().deregister(token: "abc") == false)
     }
+}
 }

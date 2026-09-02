@@ -17,7 +17,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct DWMBApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var controller = ClientController()
+    @State private var controller: ClientController
+
+    init() {
+        let logger = DWMBLogger()
+        // No notifier without a bundle: `MacNotifier.forward` would be a silent no-op, and a
+        // backup-only Start must know it has nothing to deliver through.
+        _controller = State(initialValue: ClientController(
+            logger: logger,
+            localNotifier: MacNotifier.isAvailable ? MacNotifier(logger: logger) : nil))
+    }
 
     var body: some Scene {
         Window("Don't Wallop Me Bro", id: "main") {
@@ -36,6 +45,11 @@ struct DWMBApp: App {
                 }
                 Button("Open Log File") {
                     NSWorkspace.shared.activateFileViewerSelecting([controller.logger.fileURL])
+                }
+                Button("Open Backup Config") {
+                    // Creates the commented template first, so there is always a file to reveal.
+                    BackupConfig.writeTemplateIfMissing()
+                    NSWorkspace.shared.activateFileViewerSelecting([BackupConfig.defaultFileURL])
                 }
             }
         }
